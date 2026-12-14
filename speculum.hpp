@@ -1,5 +1,6 @@
 /*
 * speculum.hpp
+* by https://github.com/lenartkladnik
 *
 * Copyright (C) 2026  Lenart Kladnik
 * You may use, distribute and modify this code under the terms of the GPL license,
@@ -73,6 +74,9 @@
 * };
 *
 */
+
+#ifndef SPECULUM_H
+#define SPECULUM_H
 
 #include <meta>
 #include <vector>
@@ -528,3 +532,5 @@ namespace speculum {
     return new_id;
   }
 }
+
+#endif
