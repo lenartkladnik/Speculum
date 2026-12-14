@@ -430,8 +430,12 @@ namespace speculum {
     TPrimaryKey primary_key;
     std::vector<std::string> values;
 
+    bool has_marked_primary_key = false;
+
     template for (unsigned i = 1; constexpr auto member : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-      sql += std::meta::identifier_of(member);
+      auto idf = std::meta::identifier_of(member);
+
+      sql += idf;
       sql += (i++ == size) ? ")" : ", ";
       int value_duplicate_instance = 0;
 
@@ -467,6 +471,7 @@ namespace speculum {
       }
 
       if (has_annotation<speculum::primary_key>(member)) {
+        has_marked_primary_key = true;
         if (sql_type<typename[:std::meta::type_of(member):]>() == "TEXT") {
           if constexpr (std::is_same_v<TPrimaryKey, typename[:std::meta::type_of(^^value):]>) {
             primary_key = value;
@@ -483,6 +488,10 @@ namespace speculum {
       }
 
       values.push_back(value);
+    }
+
+    if (!has_marked_primary_key) {
+      throw std::invalid_argument("Tried to write object that doesn't define a primary key.");
     }
 
     sql += " VALUES (";
