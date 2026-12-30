@@ -1,6 +1,6 @@
 [![CodeFactor](https://www.codefactor.io/repository/github/lenartkladnik/speculum/badge/main)](https://www.codefactor.io/repository/github/lenartkladnik/speculum/overview/main)
 
-### Speculum
+# Speculum
 
 Effortlessly use sqlite databases in your code.
 
