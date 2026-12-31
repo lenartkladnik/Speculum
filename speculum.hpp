@@ -82,6 +82,12 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cassert>
+#include <charconv>
+#include <format>
+#include <memory>
+#include <ranges>
+#include <stdexcept>
 #include <sqlite3.h>
 #include "lib/nlohmann/json.hpp"
 
@@ -180,12 +186,7 @@ namespace speculum {
       if (s == "false" || s == "0") return false;
       throw std::invalid_argument("When converting: Invalid bool '" + s + "'.");
     } else if constexpr (std::is_convertible_v<T, std::string>) {
-      std::string r = s;
-      // remove quotes around string
-      r.erase(r.begin());
-      r.pop_back();
-
-      return r;
+      return s;
     } else if constexpr (std::is_integral_v<T>) {
       T v{};
       auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
@@ -193,13 +194,10 @@ namespace speculum {
       return v;
     } else if constexpr (std::is_floating_point_v<T>) {
       return static_cast<T>(std::stod(s));
+    } else if constexpr (std::ranges::range<T>) {
+      return nlohmann::json::parse(s).template get<T>();
     } else {
-      std::string json = s;
-      std::replace(json.begin(), json.end(), '\'', '\"');
-      json.erase(json.begin());
-      json.pop_back();
-
-      return from_json<T>(json);
+      return from_json<T>(s);
     }
   }
 
@@ -249,9 +247,9 @@ namespace speculum {
           if constexpr (constexpr auto D = std::meta::dealias(^^T); D == ^^bool)
               out += v ? "true" : "false";
           else if constexpr (std::meta::is_arithmetic_type(D))
-              out += std::to_string(v);
+              out += std::format("{}", v);
           else if constexpr (std::meta::is_convertible_type(D, ^^std::string_view))
-              out = out + '"' + v + '"';
+              out += nlohmann::json(std::string(std::string_view(v))).dump();
           else if constexpr (std::ranges::range<T>)
           {
               out += '[';
@@ -261,7 +259,7 @@ namespace speculum {
               out += ']';
           }
           else
-              out += '\n' + dump(v); // recursion if “v” is an aggregate
+              out += dump(v); // recursion if “v” is an aggregate
       }
   };
 
@@ -272,7 +270,9 @@ namespace speculum {
     } else if constexpr (std::is_same_v<T, const char*>) {
       return std::string(o);
     } else if constexpr (std::is_arithmetic_v<T>) {
-      return std::to_string(o);
+      return std::format("{}", o);
+    } else if constexpr (std::is_same_v<T, bool>) {
+      return o ? "1" : "0";
     } else {
       return Json::dump<T>(o);
     }
@@ -300,8 +300,9 @@ namespace speculum {
 
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
       throw std::runtime_error("Failed to prepare sqlite query: '" + std::string(sqlite3_errmsg(db)) + "'.");
-      return result;
     }
+
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> guard(stmt, &sqlite3_finalize);
 
     bind_func(stmt);
 
@@ -315,10 +316,7 @@ namespace speculum {
     }
     if (rc != SQLITE_DONE) {
       throw std::runtime_error("Failed to execute sqlite query: '" + std::string(sqlite3_errmsg(db)) + "'.");
-      // no need to exit since finalize still needs to run
     }
-
-    sqlite3_finalize(stmt);
 
     return result;
   }
@@ -385,7 +383,7 @@ namespace speculum {
     sql += std::meta::identifier_of(^^T);
     sql += " WHERE " + field + " = ?;";
 
-    auto parsed_value = (sql_type<TValue>() == "TEXT") ? "'" + general_to_string(value) + "'" : general_to_string(value);
+    auto parsed_value = general_to_string(value);
 
     run_sql(db, sql, parsed_value);
   }
@@ -396,7 +394,7 @@ namespace speculum {
     sql += std::meta::identifier_of(^^T);
     sql += " WHERE " + field + " = ?;";
 
-    auto parsed_value = (sql_type<TValue>() == "TEXT") ? "'" + general_to_string(value) + "'" : general_to_string(value);
+    auto parsed_value = general_to_string(value);
 
     std::vector<T> result;
     for (const auto& each : run_sql(db, sql, parsed_value)) {
@@ -422,8 +420,26 @@ namespace speculum {
     return result;
   }
 
-  template<typename TPrimaryKey, typename T>
-  TPrimaryKey write(sqlite3* db, T object) {
+  template<typename T>
+  consteval std::meta::info primary_key_member() {
+    for (auto member : std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked())) {
+      if (has_annotation<speculum::primary_key>(member)) {
+        return member;
+      }
+    }
+
+    return std::meta::info{};
+  }
+
+  template<typename TRequestedPrimaryKey = void, typename T>
+  auto write(sqlite3* db, T object) {
+    constexpr auto key = primary_key_member<T>();
+    static_assert(key != std::meta::info{}, "Tried to write object without a primary key.");
+
+    using TPrimaryKey = typename [:std::meta::type_of(key):];
+
+    static_assert(std::is_void_v<TRequestedPrimaryKey> || std::is_same_v<TRequestedPrimaryKey, TPrimaryKey>, "Requested and actual primary keys don't match.");
+
     std::string sql = "INSERT OR REPLACE INTO ";
     sql += std::meta::identifier_of(^^T);
     sql += " (";
@@ -431,65 +447,39 @@ namespace speculum {
     constexpr auto ctx = std::meta::access_context::unchecked();
     constexpr auto size = std::meta::nonstatic_data_members_of(^^T, ctx).size();
 
-    TPrimaryKey primary_key;
     std::vector<std::string> values;
 
-    bool has_marked_primary_key = false;
-
     template for (unsigned i = 1; constexpr auto member : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
-      auto idf = std::meta::identifier_of(member);
-
-      sql += idf;
+      sql += std::meta::identifier_of(member);
       sql += (i++ == size) ? ")" : ", ";
 
       if (has_annotation<speculum::unique>(member) && !has_annotation<speculum::primary_key>(member)) {
-
-      for (const auto& each : query_all<T>(db)) {
-        if (each.[:member:] == object.[:member:]) {
-          throw std::runtime_error("Field '" + std::string(std::meta::identifier_of(member)) + "' failed unique constraint while writing (value '" + general_to_string(object.[:member:]) + "').");
-        }
-      }
-
-      std::string value = general_to_string(object.[:member:]);
-
-      if (has_annotation<speculum::primary_key>(member)) {
-        has_marked_primary_key = true;
-        if (sql_type<typename[:std::meta::type_of(member):]>() == "TEXT") {
-          if constexpr (std::is_same_v<TPrimaryKey, typename[:std::meta::type_of(^^value):]>) {
-            primary_key = value;
-          } else {
-            throw std::invalid_argument("Actual primary key type doesn't match requested primary key type.");
-          }
-        } else {
-          if constexpr (std::is_same_v<TPrimaryKey, typename[:std::meta::type_of(member):]>) {
-            primary_key = object.[:member:];
-          } else {
-            throw std::invalid_argument("Actual primary key type doesn't match requested primary key type.");
+        for (const auto& each : query_all<T>(db)) {
+          if (each.[:member:] == object.[:member:] && !(each.[:key:] == object.[:key:])) {
+            throw std::runtime_error("Field '" + std::string(std::meta::identifier_of(member)) + "' failed unique constraint while writing (value '" + general_to_string(object.[:member:]) + "').");
           }
         }
       }
 
-      values.push_back(value);
-    }
-
-    if (!has_marked_primary_key) {
-      throw std::invalid_argument("Tried to write object that doesn't define a primary key.");
+      values.push_back(general_to_string(object.[:member:]));
     }
 
     sql += " VALUES (";
-    for (size_t i = 1; const auto& _ : values) {
-      sql += "?"; // so it is sanitized by bind
-      sql += (i++ == size) ? ");" : ", ";
+    for (size_t i = 0; i < values.size(); i++) {
+      sql += (i + 1 == values.size()) ? "?);" : "?, "; // sanitized by bind
     }
 
     run_sql_range(db, sql, values);
 
-    return primary_key;
+    return object.[:key:];
   }
+
+  template<typename T>
+  int next_id(sqlite3* db);
 
   template<typename T, typename TValue>
   int assign_id(sqlite3* db, TValue value, std::string field = "id") {
-    std::vector<T> existing = query_by(db, value, field);
+    std::vector<T> existing = query_by<T>(db, value, field);
     if (existing.size() > 0) {
       if (existing.size() != 1) {
         throw std::runtime_error(("Ambiguous assign id since there is more than one object with the same value '" + general_to_string(value) + "' in the same field '" + field + "'.").c_str());
