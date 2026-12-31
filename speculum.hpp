@@ -441,38 +441,16 @@ namespace speculum {
 
       sql += idf;
       sql += (i++ == size) ? ")" : ", ";
-      int value_duplicate_instance = 0;
 
       if (has_annotation<speculum::unique>(member) && !has_annotation<speculum::primary_key>(member)) {
-        bool found_repeat = false;
 
-        while (true) {
-          for (const auto& each : query_all<T>(db)) {
-            if (each.[:member:] == object.[:member:]) {
-              if (sql_type<typename[:std::meta::type_of(member):]>() == "TEXT") {
-                value_duplicate_instance++;
-                found_repeat = true;
-              } else {
-                throw std::runtime_error("Non text argument '" + std::string(std::meta::identifier_of(member)) + "' failed unique constraint while writing.");
-              }
-            }
-          }
-
-          if (found_repeat) {
-            found_repeat = false;
-          } else {
-            break;
-          }
+      for (const auto& each : query_all<T>(db)) {
+        if (each.[:member:] == object.[:member:]) {
+          throw std::runtime_error("Field '" + std::string(std::meta::identifier_of(member)) + "' failed unique constraint while writing (value '" + general_to_string(object.[:member:]) + "').");
         }
       }
 
       std::string value = general_to_string(object.[:member:]);
-
-      if (sql_type<typename[:std::meta::type_of(member):]>() == "TEXT") {
-        value = "'" + value + ((value_duplicate_instance > 0) ? (" #" + std::to_string(value_duplicate_instance)) : "") + "'";
-      } else if (value_duplicate_instance > 0) {
-        throw std::runtime_error("Non text argument '" + std::string(std::meta::identifier_of(member)) + "' failed unique constraint while writing.");
-      }
 
       if (has_annotation<speculum::primary_key>(member)) {
         has_marked_primary_key = true;
@@ -529,7 +507,7 @@ namespace speculum {
     for (const auto& each : query_all<T>(db)) {
       new_id = std::max(each.id, new_id);
     }
-    return new_id;
+    return new_id + 1;
   }
 }
 
